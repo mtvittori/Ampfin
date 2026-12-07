@@ -46,6 +46,25 @@ enum MacSection: String, Identifiable {
     }
 }
 
+/// The "iPod" row of the sidebar; its menu starts the sync from anywhere.
+private struct IPodSidebarRow: View {
+    @EnvironmentObject var viewModel: JellyfinViewModel
+    @ObservedObject private var volume = IPodVolume.shared
+    @ObservedObject private var sync = IPodSync.shared
+
+    var body: some View {
+        Label(MacSection.ipod.title, systemImage: MacSection.ipod.systemImage)
+            .contextMenu {
+                if sync.isRunning {
+                    Button("Annulla la sincronizzazione") { sync.cancel() }
+                } else {
+                    Button("Sincronizza iPod") { sync.start(viewModel: viewModel) }
+                        .disabled(!volume.isConnected)
+                }
+            }
+    }
+}
+
 struct MacShell: View {
     @EnvironmentObject var viewModel: JellyfinViewModel
 
@@ -158,7 +177,7 @@ struct MacShell: View {
             }
 
             Section("Dispositivi") {
-                Label(MacSection.ipod.title, systemImage: MacSection.ipod.systemImage).tag(MacSection.ipod)
+                IPodSidebarRow().tag(MacSection.ipod)
             }
         }
         .listStyle(.sidebar)

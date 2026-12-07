@@ -128,6 +128,10 @@ struct IPodSummary: Sendable {
     var added = 0
     var removed = 0
     var skipped = 0
+    /// Songs not copied because the iPod already has them as a file of the user's.
+    var duplicates = 0
+    /// Ampfin copies taken off because the user has the song as a file of their own.
+    var healed = 0
     var errors: [String] = []
     /// Set when the sync stopped before the end: not enough space, iPod unplugged, cancelled.
     var stopReason: String?
@@ -146,6 +150,8 @@ final class IPodSync: ObservableObject {
     @Published private(set) var stats: [String: IPodEntryStats] = [:]
     /// The whole selection, a song in two places counted once.
     @Published private(set) var total = IPodEntryStats(tracks: 0, bytes: 0)
+    /// Ids of the songs in `total`, for the library check (what is left to copy).
+    @Published private(set) var selectedIds: Set<String> = []
 
     private var task: Task<Void, Never>?
     /// Playlist contents, fetched once per session: the list asks for them at every change.
@@ -191,13 +197,15 @@ final class IPodSync: ObservableObject {
             await Task.yield()
         }
         stats = result
+        // Published only when it changed: the page works the library check out again on every change.
+        if selectedIds != Set(union.keys) { selectedIds = Set(union.keys) }
         total = IPodEntryStats(
             tracks: union.count,
             bytes: union.values.reduce(0) { $0 + Self.makeTrackLight($1).estimatedBytes(for: format) })
     }
 
     /// Only duration and container matter for the size.
-    private static func makeTrackLight(_ item: AudioItem) -> IPodTrack {
+    nonisolated static func makeTrackLight(_ item: AudioItem) -> IPodTrack {
         IPodTrack(id: item.Id, title: item.Name, artist: "", albumArtist: "", album: nil, albumId: nil,
                   genre: nil, year: nil, trackNumber: nil, trackTotal: nil, disc: nil, discCount: 1,
                   container: item.containerName, duration: item.duration ?? 0, dateCreated: nil)
@@ -361,7 +369,8 @@ final class IPodSync: ObservableObject {
 
     // MARK: Running
 
-    func start(viewModel: JellyfinViewModel) {
+    /// `healDuplicates`: one-shot, also removes the Ampfin copy of songs the user has as a file.
+    func start(viewModel: JellyfinViewModel, healDuplicates: Bool = false) {
         guard !isRunning else { return }
         let volume = IPodVolume.shared
         volume.refresh()
@@ -387,20 +396,27 @@ final class IPodSync: ObservableObject {
             guard let self else { return }
             let resolved = await self.resolve(viewModel: viewModel)
             if !resolved.failed.isEmpty {
-                self.finish(IPodSummary(stopReason: "Non riesco a leggere dal server: \(resolved.failed.joined(separator: ", ")). Non tocco l'iPod."))
+                self.finish(IPodSummary(stopReason: "Non riesco a leggere dal server: \(resolved.failed.joined(separator: ", ")). Non tocco l'iPod."), viewModel: viewModel)
                 return
             }
             if Task.isCancelled {
-                self.finish(IPodSummary(stopReason: "Sincronizzazione annullata."))
+                self.finish(IPodSummary(stopReason: "Sincronizzazione annullata."), viewModel: viewModel)
+                return
+            }
+            // The user's own files, to leave out the songs they already have (tags are cached).
+            let userFiles = IPodLibraryCheck.skipDuplicates || healDuplicates ? await IPodLibraryCheck.shared.userIndex(root: root) : nil
+            if Task.isCancelled {
+                self.finish(IPodSummary(stopReason: "Sincronizzazione annullata."), viewModel: viewModel)
                 return
             }
             let worker = IPodWorker(
                 volume: root, format: format, tracks: resolved.tracks, playlists: resolved.playlists, api: api,
+                userFiles: userFiles, healDuplicates: healDuplicates,
                 progress: { snapshot in
                     DispatchQueue.main.async { MainActor.assumeIsolated { IPodSync.shared.progress = snapshot } }
                 })
             let result = await worker.run()
-            self.finish(result)
+            self.finish(result, viewModel: viewModel)
         }
     }
 
@@ -408,12 +424,14 @@ final class IPodSync: ObservableObject {
         task?.cancel()
     }
 
-    private func finish(_ result: IPodSummary) {
+    private func finish(_ result: IPodSummary, viewModel: JellyfinViewModel) {
         summary = result
         progress = nil
         isRunning = false
         task = nil
         IPodVolume.shared.refresh()
+        // What the iPod holds has changed.
+        IPodLibraryCheck.shared.run(viewModel: viewModel)
     }
 }
 #endif

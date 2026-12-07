@@ -170,6 +170,12 @@ final class IPodWorker: @unchecked Sendable {
     private let tracks: [IPodTrack]
     private let playlists: [IPodPlaylistJob]
     private let api: JellyfinAPIService
+    /// The user's own files on the iPod; nil when duplicates are not to be skipped.
+    private let userFiles: IPodUserIndex?
+    /// "Sistema i doppioni": a song the user has as a file loses its Ampfin copy too.
+    private let healDuplicates: Bool
+    /// Song id → path of the user's file that stands in for it (for the playlists).
+    private var userPaths: [String: String] = [:]
     private let onProgress: @Sendable (IPodProgress) -> Void
 
     private let fm = FileManager.default
@@ -181,7 +187,7 @@ final class IPodWorker: @unchecked Sendable {
     private let spaceMargin: Int64 = 16 * 1024 * 1024
 
     init(volume: URL, format: IPodFormat, tracks: [IPodTrack], playlists: [IPodPlaylistJob],
-         api: JellyfinAPIService, progress: @escaping @Sendable (IPodProgress) -> Void) {
+         api: JellyfinAPIService, userFiles: IPodUserIndex? = nil, healDuplicates: Bool = false, progress: @escaping @Sendable (IPodProgress) -> Void) {
         self.volume = volume
         self.format = format
         // A song wanted by several sources is written once.
@@ -189,6 +195,8 @@ final class IPodWorker: @unchecked Sendable {
         self.tracks = tracks.filter { seen.insert($0.id).inserted }
         self.playlists = playlists
         self.api = api
+        self.userFiles = userFiles
+        self.healDuplicates = healDuplicates
         self.onProgress = progress
         let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
         tempFolder = caches.appendingPathComponent("ampfin-ipod", isDirectory: true)
@@ -246,10 +254,37 @@ final class IPodWorker: @unchecked Sendable {
             return summary
         }
 
+        // Songs the user already has as a file of their own are not copied. A song Ampfin put
+        // there before stays (skipping it would delete it from the iPod), unless this run is
+        // there to heal duplicates: then the removal pass below takes the Ampfin copy off. That
+        // pass only knows manifest paths, and user files never are in the manifest.
+        var wanted = tracks
+        if let userFiles {
+            wanted = []
+            for track in tracks {
+                if let file = userFiles.match(IPodSongSig(track: track)), exists(file.path) {
+                    let ours = loaded.items[track.id].flatMap { exists($0.path) ? $0 : nil }
+                    if ours == nil {
+                        userPaths[track.id] = file.path
+                        summary.duplicates += 1
+                        continue
+                    }
+                    if healDuplicates {
+                        userPaths[track.id] = file.path
+                        summary.healed += 1
+                        continue
+                    }
+                    wanted.append(track)
+                } else {
+                    wanted.append(track)
+                }
+            }
+        }
+
         // What has to happen.
-        let planned = IPodPaths.plan(tracks, format: format)
-        let wanted = Set(planned.map(\.track.id))
-        let removals = loaded.items.filter { !wanted.contains($0.key) }
+        let planned = IPodPaths.plan(wanted, format: format)
+        let wantedIds = Set(planned.map(\.track.id))
+        let removals = loaded.items.filter { !wantedIds.contains($0.key) }
         var additions: [(track: IPodTrack, base: String)] = []
         var moves: [(track: IPodTrack, base: String, old: IPodManifest.Item)] = []
         var unchanged = 0
@@ -633,9 +668,9 @@ final class IPodWorker: @unchecked Sendable {
             }
             var lines = ["#EXTM3U"]
             for id in job.trackIds {
-                guard let item = manifest.items[id], let track = byId[id] else { continue }
+                guard let track = byId[id], let path = manifest.items[id]?.path ?? userPaths[id] else { continue }
                 lines.append("#EXTINF:\(Int(track.duration.rounded())),\(track.artist) - \(track.title)")
-                lines.append(item.path)
+                lines.append(path)
             }
             do {
                 try (lines.joined(separator: "\n") + "\n").write(to: url(path), atomically: true, encoding: .utf8)
